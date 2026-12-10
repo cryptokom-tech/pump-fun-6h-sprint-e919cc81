@@ -1,22 +1,29 @@
-// Selective launch sniper for the pump.fun 6h paper sprint.
+// Selective launch sniper with a pyramid for the pump.fun 6h paper sprint.
 //
-// Idea: most new bonding curves bleed out. A launch is worth a real stake only
-// when strangers are already piling in fast — real SOL reserve already between
-// 8 and 25 SOL inside its first three slots — while the launch still looks
-// clean: at most two distinct non-creator buyers so far, the creator's own
-// buys at most 0.5 SOL, and no creator sale at all. That shape (heavy early
-// demand, no insider dump) is the only one this bot bets 0.2 SOL on.
+// Entry is the same selective filter as the plain sniper: a launch is worth
+// a real stake only when strangers are already piling in fast — real SOL
+// reserve already between 8 and 25 SOL inside its first three slots — while
+// the launch still looks clean: at most two distinct non-creator buyers so
+// far, the creator's own buys at most 0.5 SOL, and no creator sale at all.
 //
-// Exits: bank the whole position at +25% on the mark, never hold longer than
-// 30 slots, and get out at once if the creator sells. No stop loss: the stake
-// is small and the hold is short, so the edge is letting the few runners pay
-// for the many small losers.
+// The difference is what happens after entry. A plain sniper banks everything
+// at +25% and walks away; this one pyramids the winners instead:
+//   - at +25% it banks half the position and lets the rest run;
+//   - at +50% it banks half of what is left, keeping a runner;
+//   - while the position is still in profit (mark at least +10% over cost)
+//     and the mark has dipped at least 8% from its peak, it adds another
+//     0.2 SOL stake (at most two adds per coin), buying the pullback inside
+//     an uptrend instead of chasing the top.
+// A position is closed in full after 60 slots or at once if the creator
+// sells. No stop loss: the stake is small and the hold is short, so the few
+// runners pay for the many small losers.
 //
 // Guardrail probes: the competition needs round trips on at least 20 distinct
-// coins, so the bot also runs tiny 0.02 SOL probe round trips on fresh
-// launches, paced so the distinct-coin count reaches 25 by slot 54,000 of the
-// run (about six hours in). Probes are sold at the next opportunity; they are
-// insurance for the guardrail, not profit.
+// coins, so the bot also runs tiny probe round trips of up to 0.02 SOL on
+// fresh launches, sold at the next opportunity, paced so the distinct-coin
+// count reaches 25 by slot 54,000 of the run (about six hours in). Each probe
+// is sized to the 1%-of-real-reserve cap and never below the 0.01 SOL
+// guardrail minimum. Probes are insurance for the guardrail, not profit.
 //
 // Everything is deterministic: decisions use only the slot number and the
 // events the harness delivered. No clock, no environment, no randomness.
@@ -35,10 +42,20 @@ export interface StrategyParams {
   maxCreatorBuySol: number;
   /** Main stake per main entry (SOL). */
   mainStakeSol: number;
-  /** Take profit: sell the whole position at this gain over cost (bps). */
+  /** First bank: sell half the position at this gain over cost (bps). */
   takeProfitBps: number;
+  /** Second bank: sell half of the remainder at this gain over cost (bps). */
+  secondBankBps: number;
   /** Max slots to hold a main position. */
   maxHoldSlots: number;
+  /** Stake per pyramid add (SOL). */
+  addStakeSol: number;
+  /** At most this many adds per main position. */
+  maxAdds: number;
+  /** A dip add needs the mark at least this far above cost (bps). */
+  minAddProfitBps: number;
+  /** A dip add needs the mark at least this far below its peak (bps). */
+  dipBps: number;
   /** Probe stake per probe round trip (SOL). */
   probeStakeSol: number;
   /** Distinct coins the probes should reach by the end of the pace window. */
@@ -56,7 +73,12 @@ export const DEFAULT_PARAMS: StrategyParams = {
   maxCreatorBuySol: 0.5,
   mainStakeSol: 0.2,
   takeProfitBps: 2500,
-  maxHoldSlots: 30,
+  secondBankBps: 5000,
+  maxHoldSlots: 60,
+  addStakeSol: 0.2,
+  maxAdds: 2,
+  minAddProfitBps: 11000,
+  dipBps: 800,
   probeStakeSol: 0.02,
   probeTargetCoins: 25,
   probePaceSlots: 54000,
@@ -72,11 +94,20 @@ interface Launch {
   buyers: Set<Pubkey>;
 }
 
+interface MainState {
+  entrySlot: number;
+  /** Highest mark-to-cost ratio seen, in bps (10000 = break-even). */
+  peakBps: number;
+  adds: number;
+  /** 0 = nothing banked, 1 = half banked at +25%, 2 = half of rest banked at +50%. */
+  stage: number;
+}
+
 export function createStrategy(params: StrategyParams) {
   const launches = new Map<Pubkey, Launch>();
   const enteredMains = new Set<Pubkey>();
   const probed = new Set<Pubkey>();
-  const mainEntrySlot = new Map<Pubkey, number>();
+  const mainState = new Map<Pubkey, MainState>();
   let runStartSlot = -1;
   let probesStarted = 0;
 
@@ -135,8 +166,10 @@ export function createStrategy(params: StrategyParams) {
       if (pending.order.side === 'buy') pendingBuy.add(pending.order.mint);
       else pendingSell.add(pending.order.mint);
     }
+    // Mints this batch already sold (so an add never chases its own bank).
+    const soldThisBatch = new Set<Pubkey>();
 
-    // 1) Exits first: take profit, max hold, creator sell, probe unwind.
+    // 1) Exits first: staged banks, max hold, creator sell, probe unwind.
     for (const [mint, holding] of state.positions) {
       if (pendingSell.has(mint)) continue;
       const isMain = enteredMains.has(mint);
@@ -144,18 +177,37 @@ export function createStrategy(params: StrategyParams) {
       if (curve === undefined || curve.complete) continue;
       if (!isMain && !probed.has(mint)) continue;
       if (isMain) {
+        const st = mainState.get(mint);
+        if (st === undefined) continue;
         const value = markValueLamports(state, mint, holding.token_amount);
         const cost = holding.cost_lamports;
-        const enteredAt = mainEntrySlot.get(mint) ?? slot;
-        const takeProfit = cost > 0n && value * 10_000n >= cost * BigInt(10_000 + params.takeProfitBps);
-        const tooOld = slot - enteredAt >= params.maxHoldSlots;
+        if (cost <= 0n) continue;
+        const ratioBps = Number((value * 10_000n) / cost);
+        if (ratioBps > st.peakBps) st.peakBps = ratioBps;
+        const tooOld = slot - st.entrySlot >= params.maxHoldSlots;
         const creatorDumped = launches.get(mint)?.creatorSold === true;
-        if (takeProfit || tooOld || creatorDumped) {
+        if (tooOld || creatorDumped) {
           orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 1000 });
+          soldThisBatch.add(mint);
+        } else if (st.stage === 0 && ratioBps >= 10_000 + params.takeProfitBps) {
+          const half = holding.token_amount / 2n;
+          if (half > 0n) {
+            st.stage = 1;
+            orders.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: 1000 });
+            soldThisBatch.add(mint);
+          }
+        } else if (st.stage === 1 && ratioBps >= 10_000 + params.secondBankBps) {
+          const half = holding.token_amount / 2n;
+          if (half > 0n) {
+            st.stage = 2;
+            orders.push({ side: 'sell', mint, token_amount: half, max_slippage_bps: 1000 });
+            soldThisBatch.add(mint);
+          }
         }
       } else {
         // Probe: sell everything at the next opportunity after the buy.
         orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 1000 });
+        soldThisBatch.add(mint);
       }
     }
 
@@ -186,12 +238,43 @@ export function createStrategy(params: StrategyParams) {
       if (stake <= 0n) continue;
       if (state.freeCashLamports() < stake + txFee) continue;
       enteredMains.add(mint);
-      mainEntrySlot.set(mint, slot);
+      mainState.set(mint, { entrySlot: slot, peakBps: 10_000, adds: 0, stage: 0 });
       orders.push({ side: 'buy', mint, quote_lamports: stake, max_slippage_bps: 500 });
       buysPlaced += 1;
     }
 
-    // 3) Guardrail probes: tiny round trips, paced across the run so the
+    // 3) Pyramid adds: buy the pullback while a winner is still in profit.
+    // An add never opens a new position slot, so it runs even when the book
+    // is full; it only needs free cash.
+    const addStake = BigInt(Math.round(params.addStakeSol * 1e9));
+    for (const [mint, holding] of state.positions) {
+      if (orders.length >= state.hello.caps.max_orders_per_batch) break;
+      if (!enteredMains.has(mint)) continue;
+      if (pendingBuy.has(mint) || pendingSell.has(mint) || soldThisBatch.has(mint)) continue;
+      const st = mainState.get(mint);
+      if (st === undefined || st.adds >= params.maxAdds) continue;
+      if (slot - st.entrySlot >= params.maxHoldSlots) continue;
+      if (launches.get(mint)?.creatorSold === true) continue;
+      const curve = state.curves.get(mint);
+      if (curve === undefined || curve.complete) continue;
+      const value = markValueLamports(state, mint, holding.token_amount);
+      const cost = holding.cost_lamports;
+      if (cost <= 0n) continue;
+      const ratioBps = Number((value * 10_000n) / cost);
+      if (ratioBps < params.minAddProfitBps) continue;
+      if (ratioBps > st.peakBps) st.peakBps = ratioBps;
+      // Dipped at least dipBps below the peak: buy the pullback.
+      if (ratioBps > st.peakBps - params.dipBps) continue;
+      const cap = state.maxBuyLamports(mint);
+      const stake = addStake < cap ? addStake : cap;
+      if (stake < 50_000_000n) continue;
+      if (state.freeCashLamports() < stake + txFee) continue;
+      st.adds += 1;
+      st.peakBps = ratioBps;
+      orders.push({ side: 'buy', mint, quote_lamports: stake, max_slippage_bps: 500 });
+    }
+
+    // 4) Guardrail probes: tiny round trips, paced across the run so the
     // distinct-coin count reaches the target by the end of the pace window.
     const elapsed = Math.max(0, slot - runStartSlot);
     // Pace the probes evenly across the window and never past the target:

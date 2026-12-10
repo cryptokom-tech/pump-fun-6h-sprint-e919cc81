@@ -2,7 +2,7 @@
 //
 // Idea: most new bonding curves bleed out. A launch is worth a real stake only
 // when strangers are already piling in fast — real SOL reserve already between
-// 10 and 30 SOL inside its first three slots — while the launch still looks
+// 8 and 25 SOL inside its first three slots — while the launch still looks
 // clean: at most two distinct non-creator buyers so far, the creator's own
 // buys at most 0.5 SOL, and no creator sale at all. That shape (heavy early
 // demand, no insider dump) is the only one this bot bets 0.2 SOL on.
@@ -50,8 +50,8 @@ export interface StrategyParams {
 }
 
 export const DEFAULT_PARAMS: StrategyParams = {
-  reserveMinSol: 10,
-  reserveMaxSol: 30,
+  reserveMinSol: 8,
+  reserveMaxSol: 25,
   maxEarlyBuyers: 2,
   maxCreatorBuySol: 0.5,
   mainStakeSol: 0.2,

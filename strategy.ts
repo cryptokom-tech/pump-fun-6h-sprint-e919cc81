@@ -151,11 +151,11 @@ export function createStrategy(params: StrategyParams) {
         const tooOld = slot - enteredAt >= params.maxHoldSlots;
         const creatorDumped = launches.get(mint)?.creatorSold === true;
         if (takeProfit || tooOld || creatorDumped) {
-          orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 500 });
+          orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 1000 });
         }
       } else {
         // Probe: sell everything at the next opportunity after the buy.
-        orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 500 });
+        orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: 1000 });
       }
     }
 
@@ -211,12 +211,17 @@ export function createStrategy(params: StrategyParams) {
         if (slot - launch.firstSlot > 20) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        // Only probe launches with some real activity behind them.
-        if (curve.real_quote_reserves < probeStake) continue;
-        if (state.freeCashLamports() < probeStake + txFee) continue;
+        // Size the probe to the 1%-of-reserve cap: a flat 0.02 SOL buy on a
+        // launch holding under 2 SOL of real reserve is rejected outright
+        // (max_order_size), burning the probe slot without a round trip.
+        // Keep the round trip at or above the 0.01 SOL guardrail minimum.
+        const cap = state.maxBuyLamports(mint);
+        const stake = probeStake < cap ? probeStake : cap;
+        if (stake < 10_000_000n) continue;
+        if (state.freeCashLamports() < stake + txFee) continue;
         probed.add(mint);
         probesStarted += 1;
-        orders.push({ side: 'buy', mint, quote_lamports: probeStake, max_slippage_bps: 500 });
+        orders.push({ side: 'buy', mint, quote_lamports: stake, max_slippage_bps: 500 });
         break;
       }
     }

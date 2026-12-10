@@ -194,7 +194,13 @@ export function createStrategy(params: StrategyParams) {
     // 3) Guardrail probes: tiny round trips, paced across the run so the
     // distinct-coin count reaches the target by the end of the pace window.
     const elapsed = Math.max(0, slot - runStartSlot);
-    const expectedProbes = Math.floor((params.probeTargetCoins * elapsed) / params.probePaceSlots);
+    // Pace the probes evenly across the window and never past the target:
+    // without the cap the target keeps growing with the slot number and the
+    // bot would probe every launch it sees, bleeding fees on each round trip.
+    const expectedProbes = Math.min(
+      params.probeTargetCoins,
+      Math.floor((params.probeTargetCoins * elapsed) / params.probePaceSlots),
+    );
     const probeStake = BigInt(Math.round(params.probeStakeSol * 1e9));
     if (probesStarted < expectedProbes && buysPlaced < openSlots) {
       for (const [mint, launch] of launches) {
